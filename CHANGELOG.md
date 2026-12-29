@@ -41,6 +41,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Added
+- **closegate tool-call gate in the proxy.** With a `closegate:` section in the
+  proxy config, mpl asks closegate's `POST /gate/tool-call` before forwarding a
+  matching MCP `tools/call`, and forwards it only on `allow`. `deny` and
+  `requires_human_approval` come back as an MCP tool result with
+  `isError: true`, in the wording of closegate's own hook (rule text, audit row,
+  request id and the approve-then-retry-once instruction). It fails closed:
+  closegate unreachable, a timeout, a non-2xx answer, an unreadable body or an
+  unknown decision all block the call. The actor is sent in `X-Actor-Id` from
+  the config or a deployment-set header, never from tool arguments. Each
+  decision is added to the QoM event log. Off unless configured. See
+  "Gate MCP tool calls with closegate" in the guides.
 - `crates/mpl-protocol/tests/registry_dialect_test.rs`: walks the real
   `registry/` tree and asserts every schema document compiles through
   `SchemaValidator`, and that none declares an unsupported JSON Schema dialect.
