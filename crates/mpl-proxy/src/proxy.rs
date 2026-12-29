@@ -20,6 +20,7 @@ use mpl_core::qom::{QomMetrics, QomProfile};
 use mpl_core::validation::SchemaValidator;
 
 use crate::config::{ProxyConfig, ProxyMode};
+use crate::integrations::proof_records::{CallRecord, ProofRecorder, UpstreamOutcome};
 use crate::integrations::regulus::{self, PreCall, RegulusControl, RegulusOutcome};
 use crate::integrations::GateOutcome;
 use crate::metrics::MetricsState;
@@ -136,6 +137,11 @@ pub struct ProxyState {
 
     /// closegate tool-call gate, when configured
     pub closegate: Option<Arc<crate::integrations::closegate::ClosegateGate>>,
+    /// regulog proof record writer (`None` unless `mpl.proof_records_dir` is set)
+    pub proof_recorder: Option<ProofRecorder>,
+
+    /// Actor source shared by closegate and proof records
+    pub actor: crate::integrations::actor::ActorConfig,
 
     /// regulus control plane, when configured
     pub regulus: Option<Arc<RegulusControl>>,
@@ -160,11 +166,19 @@ impl ProxyState {
             .pool_idle_timeout(config.transport.idle_timeout())
             .build()?;
 
+        // One actor source for every integration (closegate's own pair, else `actor:`).
+        let actor = crate::integrations::actor::effective(&config);
+
         // closegate tool-call gate: a bad config stops the proxy rather than failing open.
         let closegate = match &config.closegate {
-            Some(cfg) => Some(Arc::new(
-                crate::integrations::closegate::ClosegateGate::from_config(cfg)?,
-            )),
+            Some(cfg) => {
+                let mut cfg = cfg.clone();
+                cfg.actor_id = actor.id.clone();
+                cfg.actor_header_from = actor.header_from.clone();
+                Some(Arc::new(
+                    crate::integrations::closegate::ClosegateGate::from_config(&cfg)?,
+                ))
+            }
             None => None,
         };
 
@@ -226,6 +240,11 @@ impl ProxyState {
         // Load ontology specs from registry
         Self::load_ontologies_from_registry(&qom_recorder, registry_path).await;
 
+        let proof_recorder = ProofRecorder::from_config(&config)?;
+        if let Some(r) = &proof_recorder {
+            info!("Writing proof records to {}", r.dir().display());
+        }
+
         info!("Proxy state initialized");
         info!("Mode: {:?}", config.mpl.mode);
         info!("Loaded {} schemas", validator.registered_stypes().len());
@@ -245,6 +264,8 @@ impl ProxyState {
             completed_toc: Arc::new(RwLock::new(HashMap::new())),
             toc_counter: std::sync::atomic::AtomicU64::new(0),
             closegate,
+            proof_recorder,
+            actor,
             regulus,
         })
     }
@@ -794,11 +815,9 @@ impl ProxyState {
 
         // regulus (off unless configured): a tools/call is checked just before
         // closegate, below; until then its QoM event is held back so that it
-        // is stored redacted. The actor comes from closegate's resolution.
-        let regulus_meta = regulus::CallMeta::from_headers(
-            &headers,
-            self.closegate.as_deref().and_then(|g| g.actor(&headers)),
-        );
+        // is stored redacted. The actor is the shared one (integrations::actor),
+        // the same that closegate sends and the proof record names.
+        let regulus_meta = regulus::CallMeta::from_headers(&headers, self.actor.resolve(&headers));
         let regulus_tool = self
             .regulus
             .as_deref()
@@ -867,6 +886,19 @@ impl ProxyState {
                         )
                     };
 
+                // regulog proof record (#32), with only redacted copies when regulus is on.
+                if let Err(resp) = self.persist_proof_record(
+                    &headers,
+                    CallRecord {
+                        redacted_payload: regulus_tool.is_some().then_some(&stored_payload),
+                        validation: Some(&result),
+                        errors: regulus_tool.is_some().then(|| stored_errors.clone()),
+                        ..CallRecord::new(&payload)
+                    },
+                ) {
+                    return Ok(resp);
+                }
+
                 // Record failed request if learning is enabled
                 if self.traffic_recorder.is_enabled() {
                     let record = TrafficRecord {
@@ -917,6 +949,17 @@ impl ProxyState {
                     };
                     self.record_held_event(deferred_event.take(), &[], Some(gate.clone()))
                         .await;
+                    // A call regulus refused still gets its proof record.
+                    if let Err(resp) = self.persist_proof_record(
+                        &headers,
+                        CallRecord {
+                            validation: validation_result.as_ref(),
+                            gate: Some(&gate),
+                            ..CallRecord::new(&payload)
+                        },
+                    ) {
+                        return Ok(resp);
+                    }
                     if !gate.is_empty() {
                         response.extensions_mut().insert(gate);
                     }
@@ -939,6 +982,21 @@ impl ProxyState {
             Err(blocked) => {
                 self.record_held_event(deferred_event.take(), &[], None)
                     .await;
+                let (mut outcome, blocked) = *blocked;
+                if let Some((_, call)) = regulus_call.as_ref() {
+                    outcome.regulus = Some(call.summary());
+                }
+                // A call the gate blocked still gets its proof record.
+                if let Err(resp) = self.persist_proof_record(
+                    &headers,
+                    CallRecord {
+                        validation: validation_result.as_ref(),
+                        gate: Some(&outcome),
+                        ..CallRecord::new(&payload)
+                    },
+                ) {
+                    return Ok(resp);
+                }
                 return Ok(blocked);
             }
         };
@@ -971,6 +1029,10 @@ impl ProxyState {
         let response_headers = upstream_response.headers().clone();
         let body = upstream_response.bytes().await?;
         let mut response_payload: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        // The record hashes the original arguments; keep them only when regulus
+        // is about to replace `payload` with its redacted copy.
+        let raw_payload =
+            (self.proof_recorder.is_some() && regulus_call.is_some()).then(|| payload.clone());
         let mut payload = payload;
         let mut validation_errors = validation_result
             .as_ref()
@@ -1003,8 +1065,25 @@ impl ProxyState {
             regulus_outcome = Some(outcome);
         }
 
-        // The interaction record goes here and sets `record_sha256` (#32).
-        let record_sha256: Option<String> = None;
+        // regulog proof record (#32): redacted copies only; its record_sha256
+        // goes on the regulus tool_execution audit event below.
+        let record_sha256 = match self.persist_proof_record(
+            &headers,
+            CallRecord {
+                payload: raw_payload.as_ref().unwrap_or(&payload),
+                redacted_payload: regulus_outcome.as_ref().map(|o| &o.stored.payload),
+                validation: validation_result.as_ref(),
+                errors: regulus_outcome.as_ref().map(|o| o.stored.errors.clone()),
+                gate: Some(&gate_outcome),
+                upstream: Some(UpstreamOutcome {
+                    status: status_code,
+                    body: &body,
+                }),
+            },
+        ) {
+            Ok(hash) => hash,
+            Err(resp) => return Ok(resp),
+        };
 
         // regulus: the tool execution on the audit chain; a refused redaction
         // or an unrecorded event fails closed

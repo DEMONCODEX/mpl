@@ -7,7 +7,9 @@
 //! gate, upstream, regulus redaction of everything stored, interaction record,
 //! regulus audit event.
 
+pub mod actor;
 pub mod closegate;
+pub mod proof_records;
 pub mod regulus;
 
 use serde::{Deserialize, Serialize};

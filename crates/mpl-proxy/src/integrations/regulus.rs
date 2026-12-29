@@ -37,7 +37,6 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tracing::{error, warn};
 
 use super::closegate::message_of;
@@ -286,8 +285,8 @@ pub struct ToolCall {
     pub argument_names: Vec<String>,
 }
 
-/// Who sent a request: the MCP session id and the actor closegate's actor
-/// resolution found (configured `actor_id` or the deployment-set header).
+/// Who sent a request: the MCP session id and the shared actor
+/// (`integrations::actor`, the same one closegate and the proof record use).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CallMeta {
     pub session: Option<String>,
@@ -908,71 +907,12 @@ fn write_response_strings(response: &mut Value, it: &mut dyn Iterator<Item = Str
 
 // ── hashing ─────────────────────────────────────────────────────────────────
 
-/// SHA-256 (hex) over the canonical JSON of the arguments: keys sorted,
-/// compact separators and non-ASCII escaped, the same bytes as Python's
-/// `json.dumps(args, sort_keys=True, separators=(",", ":"))` that regulog
-/// uses for `arguments_sha256`.
+/// SHA-256 (hex) over regulog's canonical JSON of the arguments
+/// (`json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`).
+/// The one implementation shared with the interaction record
+/// (`mpl_core::proof_record::arguments_sha256`), so the two hashes cannot diverge.
 pub fn arguments_sha256(arguments: &Value) -> String {
-    let mut canonical = String::new();
-    write_canonical(arguments, &mut canonical);
-    let digest = Sha256::digest(canonical.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn write_canonical(v: &Value, out: &mut String) {
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => write_canonical_str(s, out),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical_str(k, out);
-                out.push(':');
-                write_canonical(&map[k], out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn write_canonical_str(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
-                let mut buf = [0u16; 2];
-                for unit in c.encode_utf16(&mut buf) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    mpl_core::proof_record::arguments_sha256(arguments)
 }
 
 // ── responses ───────────────────────────────────────────────────────────────
@@ -1069,17 +1009,15 @@ mod tests {
     #[test]
     fn arguments_hash_matches_python_json_dumps() {
         // python3 -c 'import json,hashlib; print(hashlib.sha256(json.dumps(
-        //   {"b":[1,"x"],"a":"caf\u00e9 \"q\"","c":None}, sort_keys=True,
-        //   separators=(",",":")).encode()).hexdigest())'
-        let mut s = String::new();
-        write_canonical(
-            &json!({"b": [1, "x"], "a": "caf\u{e9} \"q\"", "c": null}),
-            &mut s,
+        //   {"b":[1,"x"],"a":"caf\u00e9 \"q\"","c":None,"e":"\U0001F600","f":1e-07},
+        //   sort_keys=True, separators=(",",":"), ensure_ascii=False
+        //   ).encode()).hexdigest())'
+        assert_eq!(
+            arguments_sha256(&json!({
+                "b": [1, "x"], "a": "caf\u{e9} \"q\"", "c": null, "e": "\u{1F600}", "f": 1e-7
+            })),
+            "6697f54de291718f000155a1501df7f8f45da8b27a88cd6c121cad1cae63109c"
         );
-        assert_eq!(s, r#"{"a":"caf\u00e9 \"q\"","b":[1,"x"],"c":null}"#);
-        let mut e = String::new();
-        write_canonical_str("\u{1F600}", &mut e);
-        assert_eq!(e, r#""\ud83d\ude00""#);
     }
 
     #[test]

@@ -302,6 +302,9 @@ async fn harness_full(
             registry: registry.to_string_lossy().into_owned(),
             mode: ProxyMode::Transparent,
             required_profile: Some("qom-basic".into()),
+            // Proof records on in every test: `everything_stored` then checks
+            // the record files hold no unredacted text either.
+            proof_records_dir: Some(dir.join("proofs").to_string_lossy().into_owned()),
             ..Default::default()
         },
         observability: ObservabilityConfig {
@@ -792,5 +795,130 @@ async fn regulus_checks_before_closegate_and_shares_its_actor() {
     assert!(checks
         .iter()
         .all(|c| c["context"]["agent_name"] == "llm:payments-agent"));
+    assert_no_pii(&everything_stored(&h).await);
+}
+
+// ── regulog proof records (#32) ─────────────────────────────────────────────
+
+fn proof_records(h: &Harness) -> Vec<mpl_core::proof_record::CanonValue> {
+    use mpl_core::proof_record::{parse_json, verify_record_file, RecordStatus};
+    let dir = h.dir.join("proofs");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        assert_eq!(verify_record_file(&p).unwrap().status, RecordStatus::Valid);
+        out.push(parse_json(&std::fs::read_to_string(&p).unwrap()).unwrap());
+    }
+    out
+}
+
+fn str_at<'a>(v: &'a mpl_core::proof_record::CanonValue, path: &[&str]) -> Option<&'a str> {
+    path.iter().try_fold(v, |v, k| v.get(k))?.as_str()
+}
+
+#[tokio::test]
+async fn proof_record_holds_redacted_arguments_and_links_the_audit_chain() {
+    let h = harness().await;
+    let (status, _, _) = send(&h, &tool_call(90), Some("sess-90")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let records = proof_records(&h);
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    // Redacted copies only; the raw arguments appear only as their hash.
+    assert_eq!(
+        str_at(rec, &["inputs", "redacted_arguments", "to"]),
+        Some(EMAIL_TOKEN)
+    );
+    assert_eq!(
+        str_at(rec, &["inputs", "redacted_arguments", "iban"]),
+        Some(IBAN_TOKEN)
+    );
+    let args_sha = str_at(rec, &["inputs", "arguments_sha256"]).unwrap();
+    assert_eq!(args_sha, arguments_sha256(&transfer_args()));
+
+    // One arguments_sha256 for both, and the audit event points at the record.
+    let audits = calls(&h, "/v1/audit/events");
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0]["details"]["arguments_sha256"], args_sha);
+    assert_eq!(
+        audits[0]["details"]["record_sha256"].as_str(),
+        str_at(rec, &["record_sha256"])
+    );
+
+    // verdict.regulus is the regulus decision, with the redaction counts.
+    assert_eq!(
+        str_at(rec, &["verdict", "regulus", "decision"]),
+        Some("allow")
+    );
+    assert_eq!(
+        str_at(rec, &["verdict", "regulus", "arguments_sha256"]),
+        Some(args_sha)
+    );
+    assert!(rec
+        .get("verdict")
+        .and_then(|v| v.get("regulus"))
+        .and_then(|r| r.get("redactions"))
+        .is_some());
+    // The schema error quoted the email; the record holds the redacted one.
+    let errors = rec
+        .get("verdict")
+        .and_then(|v| v.get("contract"))
+        .and_then(|c| c.get("errors"))
+        .unwrap();
+    assert!(mpl_core::proof_record::canonical_json(errors).contains(EMAIL_TOKEN));
+    assert_no_pii(&everything_stored(&h).await);
+}
+
+#[tokio::test]
+async fn refused_calls_get_a_record_with_the_regulus_decision() {
+    let h = harness().await;
+    h.stub.lock().unwrap().tool = Some(Answer::Block);
+    let (_, _, body) = send(&h, &tool_call(91), None).await;
+    assert_refused(&body, 91, "block");
+
+    let records = proof_records(&h);
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    use mpl_core::proof_record::CanonValue;
+    let verdict = rec.get("verdict").unwrap();
+    assert_eq!(verdict.get("forwarded"), Some(&CanonValue::Bool(false)));
+    assert_eq!(str_at(verdict, &["regulus", "decision"]), Some("block"));
+    // Nothing was redacted before the refusal, so nothing but the hash is kept.
+    assert_eq!(
+        rec.get("inputs").unwrap().get("redacted_arguments"),
+        Some(&CanonValue::Null)
+    );
+    assert_no_pii(&everything_stored(&h).await);
+}
+
+#[tokio::test]
+async fn record_regulus_and_closegate_name_the_same_actor() {
+    let h = harness_full(None, 1000, Some(unreachable_closegate())).await;
+    let (_, _, body) = send(&h, &tool_call(92), None).await;
+    assert_eq!(body["result"]["isError"], true);
+
+    let records = proof_records(&h);
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    assert_eq!(
+        str_at(rec, &["inputs", "actor"]),
+        Some("llm:payments-agent")
+    );
+    let checks = calls(&h, "/v1/check");
+    assert_eq!(checks[0]["context"]["agent_name"], "llm:payments-agent");
+    // closegate blocked it (unreachable: mpl decided), after regulus allowed it.
+    assert_eq!(
+        str_at(rec, &["verdict", "closegate", "decided_by"]),
+        Some("mpl")
+    );
+    assert_eq!(
+        str_at(rec, &["verdict", "closegate", "decision"]),
+        Some("deny")
+    );
+    assert_eq!(
+        str_at(rec, &["verdict", "regulus", "decision"]),
+        Some("allow")
+    );
     assert_no_pii(&everything_stored(&h).await);
 }

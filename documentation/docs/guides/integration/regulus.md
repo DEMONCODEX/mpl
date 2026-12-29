@@ -44,7 +44,7 @@ sequenceDiagram
 5. **Redaction before anything is stored.** The string values of the arguments, of the result (or JSON-RPC error) and of any schema-validation errors go to regulus for redaction. The QoM event log, the learning samples and the interaction record only get the redacted copies. The tool name, `jsonrpc` and `id` stay as they are. Numbers and booleans are not sent.
 6. **Audit.** `POST /v1/audit/events` with type `tool_execution`, operation `tool.call`, the tool name as `resource`, outcome `success` or `failure`, and in `details` the argument **names** (never the values) and `arguments_sha256`. When the interaction record is written, its `record_sha256` is added too, so the regulus chain and the MPL record point at each other.
 
-`arguments_sha256` is the SHA-256 of the original arguments as canonical JSON (keys sorted, no spaces, non-ASCII escaped), the same bytes as Python's `json.dumps(arguments, sort_keys=True, separators=(",", ":"))`. It lets anyone holding the original arguments prove what the call was, while the stored copies stay redacted.
+`arguments_sha256` is the SHA-256 of the original arguments as regulog's canonical JSON (keys sorted, no spaces, non-ASCII written as UTF-8, floats as Python writes them), the same bytes as Python's `json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`. The [proof record](regulog-proof-records.md) uses the same function, so its `inputs.arguments_sha256` always equals the audit event's. It lets anyone holding the original arguments prove what the call was, while the stored copies stay redacted.
 
 The decisions also travel with the call: `GateOutcome.regulus` (on the response extensions and on the call's QoM event) holds the `tool` decision, control, code, clause, its audit reference, `arguments_sha256`, the redaction counts and the audit reference of the `tool_execution` event. It holds no argument or result text.
 
@@ -101,7 +101,7 @@ regulus:
 | `url` | regulus-server base URL, `http://` or `https://`. |
 | `token_env` | Environment variable that holds the bearer token. The token never goes in the file. When the variable is unset, no `Authorization` header is sent. |
 | `timeout_ms` | Timeout for each request to regulus, in milliseconds. Must be positive. |
-| `context` | The `CallContext`: `app_name`, `agent_name`, `tenant_id`, `user_id`, `session_id`, `invocation_id`, `purpose_code`, `subject_id`, `region`, `identity_expires_at` (ISO 8601) and `attributes` (string map). Unknown keys are an error. When `session_id` is not set, the MCP session id is sent. When `agent_name` is not set and closegate is configured, the actor closegate resolves (its `actor_id`, or the `actor_header_from` header) is sent as `agent_name`, so both services see the same agent. An `identity_expires_at` that is not a valid date-time is sent as `1970-01-01T00:00:00Z`, so calls fail closed. |
+| `context` | The `CallContext`: `app_name`, `agent_name`, `tenant_id`, `user_id`, `session_id`, `invocation_id`, `purpose_code`, `subject_id`, `region`, `identity_expires_at` (ISO 8601) and `attributes` (string map). Unknown keys are an error. When `session_id` is not set, the MCP session id is sent. When `agent_name` is not set, the proxy's shared actor is sent as `agent_name` (the top-level `actor:` config, or `closegate.actor_id` / `actor_header_from` when set), so regulus, closegate and the proof record all name the same agent. An `identity_expires_at` that is not a valid date-time is sent as `1970-01-01T00:00:00Z`, so calls fail closed. |
 
 ## Try it
 
