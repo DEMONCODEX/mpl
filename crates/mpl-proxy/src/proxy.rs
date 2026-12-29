@@ -20,8 +20,10 @@ use mpl_core::qom::{QomMetrics, QomProfile};
 use mpl_core::validation::SchemaValidator;
 
 use crate::config::{ProxyConfig, ProxyMode};
+use crate::integrations::regulus::{self, PreCall, RegulusControl, RegulusOutcome};
+use crate::integrations::GateOutcome;
 use crate::metrics::MetricsState;
-use crate::qom_recorder::{QomRecorder, QomRecorderConfig, QomScores};
+use crate::qom_recorder::{QomEvent, QomRecorder, QomRecorderConfig, QomScores};
 use crate::traffic::TrafficRecorder;
 
 /// MPL headers
@@ -134,6 +136,9 @@ pub struct ProxyState {
 
     /// closegate tool-call gate, when configured
     pub closegate: Option<Arc<crate::integrations::closegate::ClosegateGate>>,
+
+    /// regulus control plane, when configured
+    pub regulus: Option<Arc<RegulusControl>>,
 }
 
 impl ProxyState {
@@ -181,6 +186,14 @@ impl ProxyState {
         ];
 
         let metrics = Arc::new(MetricsState::new());
+
+        let regulus = match &config.regulus {
+            Some(rc) => {
+                info!("regulus control plane: {}", rc.url);
+                Some(Arc::new(RegulusControl::new(rc)?))
+            }
+            None => None,
+        };
 
         // Initialize traffic recorder. Expand `~/` so a literal `~/.mpl/...`
         // directory isn't created wherever the binary was invoked.
@@ -232,6 +245,7 @@ impl ProxyState {
             completed_toc: Arc::new(RwLock::new(HashMap::new())),
             toc_counter: std::sync::atomic::AtomicU64::new(0),
             closegate,
+            regulus,
         })
     }
 
@@ -515,6 +529,18 @@ impl ProxyState {
         envelope: &MplEnvelope,
         response: Option<&serde_json::Value>,
     ) -> ValidationResult {
+        let (result, event) = self.evaluate_request_full(envelope, response).await;
+        self.qom_recorder.record_event(event).await;
+        result
+    }
+
+    /// Validate an MPL request and build its QoM event without recording it,
+    /// so the caller can redact the event before it is stored.
+    pub async fn evaluate_request_full(
+        &self,
+        envelope: &MplEnvelope,
+        response: Option<&serde_json::Value>,
+    ) -> (ValidationResult, QomEvent) {
         let mut result = ValidationResult {
             stype: Some(envelope.stype.clone()),
             ..Default::default()
@@ -732,9 +758,8 @@ impl ProxyState {
             failure_reason,
             payload_hash,
         );
-        self.qom_recorder.record_event(event).await;
 
-        result
+        (result, event)
     }
 
     /// Forward a request to the upstream server
@@ -767,6 +792,18 @@ impl ProxyState {
         let payload: serde_json::Value =
             serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
 
+        // regulus (off unless configured): a tools/call is checked just before
+        // closegate, below; until then its QoM event is held back so that it
+        // is stored redacted. The actor comes from closegate's resolution.
+        let regulus_meta = regulus::CallMeta::from_headers(
+            &headers,
+            self.closegate.as_deref().and_then(|g| g.actor(&headers)),
+        );
+        let regulus_tool = self
+            .regulus
+            .as_deref()
+            .filter(|_| regulus::is_tool_call_request(&payload));
+
         // Try to parse as MPL envelope or create one from headers
         let envelope = if let Ok(env) = serde_json::from_slice::<MplEnvelope>(&body_bytes) {
             Some(env)
@@ -789,8 +826,16 @@ impl ProxyState {
             .unwrap_or_else(|| StypeInferrer::infer(&path, &method_str, &payload));
 
         // Validate if we have an envelope
+        let mut deferred_event = None;
         let validation_result = if let Some(ref env) = envelope {
-            let result = self.validate_request(env).await;
+            let result = if regulus_tool.is_some() {
+                // Recorded after redaction, below.
+                let (result, event) = self.evaluate_request_full(env, None).await;
+                deferred_event = Some(event);
+                result
+            } else {
+                self.validate_request(env).await
+            };
 
             // In strict mode, block invalid requests
             if !result.valid && self.is_strict() {
@@ -800,6 +845,28 @@ impl ProxyState {
                     "details": result.errors,
                 });
 
+                // With regulus, only redacted copies are stored.
+                let (stored_payload, stored_response, stored_errors) =
+                    if let Some(rg) = regulus_tool {
+                        let stored = rg
+                            .redact_for_storage(
+                                &regulus_meta,
+                                &payload,
+                                Some(&error_response),
+                                &result.errors,
+                            )
+                            .await;
+                        self.record_held_event(deferred_event.take(), &stored.errors, None)
+                            .await;
+                        (stored.payload, stored.response, stored.errors)
+                    } else {
+                        (
+                            payload.clone(),
+                            Some(error_response.clone()),
+                            result.errors.clone(),
+                        )
+                    };
+
                 // Record failed request if learning is enabled
                 if self.traffic_recorder.is_enabled() {
                     let record = TrafficRecord {
@@ -808,12 +875,12 @@ impl ProxyState {
                         stype: stype.clone(),
                         method: method_str.clone(),
                         path: path.clone(),
-                        payload: payload.clone(),
-                        response: Some(error_response.clone()),
+                        payload: stored_payload,
+                        response: stored_response,
                         status_code: Some(400),
                         duration_ms: Some(start_time.elapsed().as_millis() as u64),
                         validation_passed: false,
-                        validation_errors: result.errors.clone(),
+                        validation_errors: stored_errors,
                     };
                     self.traffic_recorder.record(record);
                 }
@@ -833,8 +900,33 @@ impl ProxyState {
             None
         };
 
+        // regulus: kill switch and policy, before closegate.
+        let mut regulus_call = None;
+        if let Some(rg) = self.regulus.as_deref() {
+            match rg.before_forward(&payload, regulus_meta).await {
+                PreCall::Pass => {}
+                PreCall::Proceed(call) => regulus_call = Some((rg, *call)),
+                PreCall::Respond(refused) => {
+                    let regulus::Refused {
+                        decision,
+                        mut response,
+                    } = *refused;
+                    let gate = GateOutcome {
+                        regulus: decision,
+                        ..Default::default()
+                    };
+                    self.record_held_event(deferred_event.take(), &[], Some(gate.clone()))
+                        .await;
+                    if !gate.is_empty() {
+                        response.extensions_mut().insert(gate);
+                    }
+                    return Ok(response);
+                }
+            }
+        }
+
         // closegate tool-call gate: a gated tools/call is forwarded only on "allow".
-        let gate_outcome = match crate::integrations::closegate::apply(
+        let mut gate_outcome = match crate::integrations::closegate::apply(
             self.closegate.as_deref(),
             &self.qom_recorder,
             &stype,
@@ -844,8 +936,15 @@ impl ProxyState {
         .await
         {
             Ok(outcome) => outcome,
-            Err(blocked) => return Ok(blocked),
+            Err(blocked) => {
+                self.record_held_event(deferred_event.take(), &[], None)
+                    .await;
+                return Ok(blocked);
+            }
         };
+        if let Some((_, call)) = regulus_call.as_ref() {
+            gate_outcome.regulus = Some(call.summary());
+        }
 
         // Build upstream request
         let mut req_builder = self.client.request(method, &uri);
@@ -856,18 +955,97 @@ impl ProxyState {
             }
         }
 
-        let upstream_response = req_builder.body(body_bytes.to_vec()).send().await?;
+        let upstream_response = match req_builder.body(body_bytes.to_vec()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                // Keep the QoM event, with nothing unredacted in it.
+                self.record_held_event(deferred_event.take(), &[], Some(gate_outcome))
+                    .await;
+                return Err(e.into());
+            }
+        };
 
         // Convert response back to axum
         let status = upstream_response.status();
         let status_code = status.as_u16();
         let response_headers = upstream_response.headers().clone();
         let body = upstream_response.bytes().await?;
+        let mut response_payload: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        let mut payload = payload;
+        let mut validation_errors = validation_result
+            .as_ref()
+            .map(|r| r.errors.clone())
+            .unwrap_or_default();
+
+        // regulus: redact everything that is stored (QoM event, learning
+        // samples, interaction record) before it is stored
+        let mut regulus_outcome = None;
+        if let Some((rg, call)) = regulus_call {
+            let stored = rg
+                .redact_for_storage(
+                    &call.meta,
+                    &payload,
+                    response_payload.as_ref(),
+                    &validation_errors,
+                )
+                .await;
+            let outcome = RegulusOutcome { call, stored };
+            gate_outcome.regulus = Some(outcome.decision(None));
+            self.record_held_event(
+                deferred_event.take(),
+                &outcome.stored.errors,
+                Some(gate_outcome.clone()),
+            )
+            .await;
+            payload = outcome.stored.payload.clone();
+            response_payload = outcome.stored.response.clone();
+            validation_errors = outcome.stored.errors.clone();
+            regulus_outcome = Some(outcome);
+        }
+
+        // The interaction record goes here and sets `record_sha256` (#32).
+        let record_sha256: Option<String> = None;
+
+        // regulus: the tool execution on the audit chain; a refused redaction
+        // or an unrecorded event fails closed
+        if let (Some(rg), Some(outcome)) = (self.regulus.as_deref(), regulus_outcome.as_ref()) {
+            let refusal = match &outcome.stored.refusal {
+                Some(refusal) => Some(refusal.clone()),
+                None => match rg
+                    .record_tool_execution(
+                        &outcome.call,
+                        regulus::tool_outcome(status_code, response_payload.as_ref()),
+                        record_sha256.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(audit) => {
+                        gate_outcome.regulus = Some(outcome.decision(Some(audit)));
+                        None
+                    }
+                    Err(refusal) => Some(*refusal),
+                },
+            };
+            if let Some(refusal) = refusal {
+                self.record_traffic_sample(TrafficRecord {
+                    id: self.traffic_recorder.next_id(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    stype,
+                    method: method_str,
+                    path,
+                    payload,
+                    response: response_payload,
+                    status_code: Some(status_code),
+                    duration_ms: Some(start_time.elapsed().as_millis() as u64),
+                    validation_passed: false,
+                    validation_errors,
+                });
+                return Ok(regulus::refusal_response(&outcome.call.id, &refusal));
+            }
+        }
 
         // Record traffic if learning is enabled
         if self.traffic_recorder.is_enabled() {
-            let response_payload: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-
             let record = TrafficRecord {
                 id: self.traffic_recorder.next_id(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
@@ -879,10 +1057,7 @@ impl ProxyState {
                 status_code: Some(status_code),
                 duration_ms: Some(start_time.elapsed().as_millis() as u64),
                 validation_passed: validation_result.as_ref().map(|r| r.valid).unwrap_or(true),
-                validation_errors: validation_result
-                    .as_ref()
-                    .map(|r| r.errors.clone())
-                    .unwrap_or_default(),
+                validation_errors,
             };
             self.traffic_recorder.record(record);
         }
@@ -906,6 +1081,36 @@ impl ProxyState {
         }
 
         Ok(response.body(Body::from(body))?)
+    }
+
+    /// Record a held-back QoM event. Its failure reason is rebuilt from the
+    /// redacted errors, or masked when there are none.
+    async fn record_held_event(
+        &self,
+        event: Option<QomEvent>,
+        redacted_errors: &[String],
+        gate: Option<GateOutcome>,
+    ) {
+        let Some(mut event) = event else {
+            return;
+        };
+        if event.failure_reason.is_some() {
+            event.failure_reason = Some(if redacted_errors.is_empty() {
+                regulus::MASK.to_string()
+            } else {
+                redacted_errors.join("; ")
+            });
+        }
+        if let Some(gate) = gate.filter(|g| !g.is_empty()) {
+            event.gate = Some(gate);
+        }
+        self.qom_recorder.record_event(event).await;
+    }
+
+    fn record_traffic_sample(&self, record: crate::traffic::TrafficRecord) {
+        if self.traffic_recorder.is_enabled() {
+            self.traffic_recorder.record(record);
+        }
     }
 
     /// Get the active QoM profile
