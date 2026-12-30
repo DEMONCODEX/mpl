@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **QoM audit logs** rotate by size, support optional retention and JSONL
+  export to stdout or stderr, and expose write failures through the
+  `mpl_qom_audit_write_failures_total` Prometheus counter ([#23](https://github.com/esploro-group/mpl/issues/23)).
+
 ### Changed
 - **Integration tests run against the current MCP Rust SDK (rmcp 3.x).** The MCP tests were
   pinned to rmcp 0.8, which `.cargo/audit.toml` ignored two advisories for; they now run against
