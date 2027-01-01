@@ -247,26 +247,27 @@ impl TlsListenerState {
             let mut sighup =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
-            let check_mtime = |last_mtimes: &mut FileMtimes,
-                               consecutive_failures: &mut u8,
-                               exhausted_mtimes: &mut Option<FileMtimes>| {
-                let current_mtimes = file_mtimes(&self.config);
-                if current_mtimes != *last_mtimes
-                    && exhausted_mtimes.as_ref() != Some(&current_mtimes)
-                {
-                    if self.try_reload("file change") {
-                        *last_mtimes = current_mtimes;
-                        *consecutive_failures = 0;
-                        *exhausted_mtimes = None;
-                    } else {
-                        *consecutive_failures = consecutive_failures.saturating_add(1);
-                        if *consecutive_failures >= MAX_RELOAD_RETRIES {
-                            *exhausted_mtimes = Some(current_mtimes);
+            let check_mtime =
+                |last_mtimes: &mut FileMtimes,
+                 consecutive_failures: &mut u8,
+                 exhausted_mtimes: &mut Option<FileMtimes>| {
+                    let current_mtimes = file_mtimes(&self.config);
+                    if current_mtimes != *last_mtimes
+                        && exhausted_mtimes.as_ref() != Some(&current_mtimes)
+                    {
+                        if self.try_reload("file change") {
+                            *last_mtimes = current_mtimes;
                             *consecutive_failures = 0;
+                            *exhausted_mtimes = None;
+                        } else {
+                            *consecutive_failures = consecutive_failures.saturating_add(1);
+                            if *consecutive_failures >= MAX_RELOAD_RETRIES {
+                                *exhausted_mtimes = Some(current_mtimes);
+                                *consecutive_failures = 0;
+                            }
                         }
                     }
-                }
-            };
+                };
 
             loop {
                 #[cfg(unix)]
@@ -295,7 +296,11 @@ impl TlsListenerState {
                 #[cfg(not(unix))]
                 {
                     interval.tick().await;
-                    check_mtime(&mut last_mtimes, &mut consecutive_failures, &mut exhausted_mtimes);
+                    check_mtime(
+                        &mut last_mtimes,
+                        &mut consecutive_failures,
+                        &mut exhausted_mtimes,
+                    );
                 }
             }
         })
