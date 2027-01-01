@@ -230,6 +230,37 @@ docker compose up -d
 curl http://localhost:9443/health  # {"status": "healthy"}
 ```
 
+### Kubernetes
+
+The chart runs the proxy as UID 1000 with `readOnlyRootFilesystem: true`, so the
+image has to be one that meets it. Nothing is published to a registry by this
+project: build the image and push it to wherever you pull images from.
+
+```bash
+docker build -t mpl-proxy .                          # multi-stage; runs as 1000
+docker tag mpl-proxy registry.example.com/mpl-proxy:0.1.2
+docker push registry.example.com/mpl-proxy:0.1.2
+```
+
+Then point the chart at that image, because its default `image.repository` is a
+placeholder:
+
+```bash
+helm install mpl-proxy ./helm/mpl-proxy \
+  --set image.repository=registry.example.com/mpl-proxy \
+  --set image.tag=0.1.2 \
+  --set transport.upstream=my-mcp-server:8080
+```
+
+QoM history is written under `/app/.mpl`, which the chart mounts as an
+`emptyDir` so the write survives a read-only root filesystem.
+
+**Upgrading from an image built before this change:** that image ran as root, so
+a data volume it wrote is owned by root and the non-root process cannot write to
+it. The [Kubernetes guide](https://docs.esploro.group/mpl/deployment/kubernetes/#upgrading-from-a-root-owned-data-volume)
+has the one-off `chown` procedure; a fresh install needs nothing, because the
+chart's data directory is an `emptyDir`.
+
 ---
 
 ## How It Works
@@ -358,7 +389,7 @@ mpl is maintained by [Esploro](https://www.esploro.group), which does evidence-f
 
 Thank you to everyone who has contributed:
 
-<!-- avatars: <img src= entries go on this line --><a href="https://github.com/WTFitsmemyself" title="WTFitsmemyself"><img src="https://github.com/WTFitsmemyself.png?size=96" width="48" height="48" alt="WTFitsmemyself"></a>
+<!-- avatars: <img src= entries go on this line --><a href="https://github.com/WTFitsmemyself" title="WTFitsmemyself"><img src="https://github.com/WTFitsmemyself.png?size=96" width="48" height="48" alt="WTFitsmemyself"></a><a href="https://github.com/praveenkumar010" title="praveenkumar010"><img src="https://github.com/praveenkumar010.png?size=96" width="48" height="48" alt="praveenkumar010"></a><a href="https://github.com/humoge7502" title="humoge7502"><img src="https://github.com/humoge7502.png?size=96" width="48" height="48" alt="humoge7502"></a><a href="https://github.com/CerealNose" title="CerealNose"><img src="https://github.com/CerealNose.png?size=96" width="48" height="48" alt="CerealNose"></a><a href="https://github.com/suirindo" title="suirindo"><img src="https://github.com/suirindo.png?size=96" width="48" height="48" alt="suirindo"></a>
 
 Want to join them? Pick a [good first issue](https://github.com/esploro-group/mpl/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee), comment to claim it, and read [AGENTS.md](AGENTS.md).
 Your merged work also counts toward **[Esploro talent](https://github.com/esploro-group/talent)**, the hub where organisations find and hire people who have shipped esploro-group projects.

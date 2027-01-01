@@ -82,6 +82,10 @@ spec:
               mountPath: {{ .Values.transport.tls.mountPath }}
               readOnly: true
             {{- end }}
+            # QoM history: /app/.mpl is owned by 1000 in the image, and has to
+            # stay writable while the root filesystem is read-only.
+            - name: data
+              mountPath: /app/.mpl
       volumes:
         - name: config
           configMap:
@@ -93,6 +97,8 @@ spec:
           secret:
             secretName: {{ .Values.transport.tls.secretName }}
         {{- end }}
+        - name: data
+          emptyDir: {}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

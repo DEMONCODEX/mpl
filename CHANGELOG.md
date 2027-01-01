@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`examples/finance-stack`**: one command runs mpl with closegate, regulus and
+  regulog in front of a demo ledger, and shows an allowed call, a call held for
+  sign-off, redaction, and verified records
+  ([#35](https://github.com/esploro-group/mpl/issues/35)).
+- **QoM audit logs** rotate by size, support optional retention and JSONL
+  export to stdout or stderr, and expose write failures through the
+  `mpl_qom_audit_write_failures_total` Prometheus counter ([#23](https://github.com/esploro-group/mpl/issues/23)).
+
 ### Changed
+- **Integration tests run against the current MCP and A2A Rust SDKs, and `.cargo/audit.toml`
+  suppresses nothing.** The MCP tests were pinned to rmcp 0.8 and the A2A tests to a2a-rs 0.1;
+  they now run against rmcp 3.17.1 and a2a-rs 0.13 with their assertions unchanged. 0.13 has no
+  `DefaultRequestProcessor`, so the A2A test agent is now a `Responder` behind
+  `ResponderMessageHandler`, and its echo waits rather than completing at once — 0.13 refuses a
+  message or a cancel for a task that has already finished. a2a-rs 0.13 uses reqwest 0.13 and
+  rustls 0.23, which retires the reqwest 0.11 chain entirely: every previous ignore is gone and
+  `cargo audit` passes with an empty list, leaving only four upstream "unmaintained" warnings that
+  do not fail the build (#53).
 - **Moved to esploro-group.** The repository now lives at
   github.com/esploro-group/mpl (the tokenshore URLs redirect). Documentation
   moves to docs.esploro.group/mpl and the website to mpl.esploro.group.
@@ -47,6 +65,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Added
+- **carveout tool-call gate.** With a `carveout:` section in the proxy config, mpl runs
+  carveout's `check_action` over its MCP stdio server before forwarding a matching
+  `tools/call`: `compliant` forwards, `violation` returns an `isError` result naming the rule
+  ids and citations, `escalate` holds the call for a person, and an unreachable or unreadable
+  answer fails closed. The verdict, rule ids and `decision_id` are recorded in the interaction
+  record. carveout's packs are unreviewed drafts: a verdict is not legal advice (#43).
+- **The proxy image runs as non-root, and the chart gives it a writable data directory.** The
+  `Dockerfile` creates the UID 1000 user the chart's `runAsNonRoot` needs, owns `/app` and a
+  `/app/.mpl` data directory, and ends with `USER 1000`; the chart mounts an `emptyDir` there so
+  QoM history is writable while the root filesystem is read-only. Nothing is published to a
+  registry: build the image and set `image.repository` (see the README). **Upgrading:** a data
+  volume written by the old, root image is owned by root — `chown -R 1000:1000` it once, or start
+  with an empty volume, before upgrading, or the non-root process cannot write its history (#21).
 - **CI: TypeScript SDK job.** `npm ci`, `npm run typecheck`, `npm test` and
   `npm run build` on Node 18 and 20, as a matrix, with npm downloads cached
   from `typescript/package-lock.json`, so a change in `typescript/` is caught

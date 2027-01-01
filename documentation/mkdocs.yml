@@ -6,7 +6,7 @@ repo_url: https://github.com/esploro-group/mpl
 repo_name: esploro-group/mpl
 edit_uri: edit/main/documentation/docs/
 
-copyright: Copyright &copy; 2024-2026 Esploro Group
+copyright: Copyright &copy; 2024-2026 Skelf Research Limited
 
 theme:
   name: material
@@ -133,6 +133,7 @@ nav:
           - MPL with A2A: guides/integration/mpl-with-a2a.md
           - Existing Infrastructure: guides/integration/existing-infrastructure.md
           - Gate MCP tool calls with closegate: guides/integration/closegate.md
+          - Ask carveout before a tool call: guides/integration/carveout.md
           - regulog Proof Records: guides/integration/regulog-proof-records.md
           - Redaction, kill switch and audit with regulus: guides/integration/regulus.md
       - Operations:

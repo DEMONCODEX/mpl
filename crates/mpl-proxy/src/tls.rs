@@ -213,21 +213,31 @@ impl TlsListenerState {
         Ok(())
     }
 
-    fn try_reload(&self, reason: &str) {
+    fn try_reload(&self, reason: &str) -> bool {
         match self.reload() {
-            Ok(()) => info!(reason, "Reloaded TLS listener certificates"),
-            Err(err) => error!(
-                reason,
-                error = %err,
-                "Failed to reload TLS certificates; keeping previous configuration"
-            ),
+            Ok(()) => {
+                info!(reason, "Reloaded TLS listener certificates");
+                true
+            }
+            Err(err) => {
+                error!(
+                    reason,
+                    error = %err,
+                    "Failed to reload TLS certificates; keeping previous configuration"
+                );
+                false
+            }
         }
     }
 
     /// Spawn a background task that reloads certificates on `SIGHUP` or file mtime changes.
     pub fn spawn_reload_watcher(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        const MAX_RELOAD_RETRIES: u8 = 5;
+
         tokio::spawn(async move {
             let mut last_mtimes = file_mtimes(&self.config);
+            let mut consecutive_failures: u8 = 0;
+            let mut exhausted_mtimes: Option<FileMtimes> = None;
             let mut interval = tokio::time::interval(RELOAD_POLL_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Consume the immediate first tick so we only check after the interval.
@@ -236,6 +246,27 @@ impl TlsListenerState {
             #[cfg(unix)]
             let mut sighup =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+            let check_mtime = |last_mtimes: &mut FileMtimes,
+                               consecutive_failures: &mut u8,
+                               exhausted_mtimes: &mut Option<FileMtimes>| {
+                let current_mtimes = file_mtimes(&self.config);
+                if current_mtimes != *last_mtimes
+                    && exhausted_mtimes.as_ref() != Some(&current_mtimes)
+                {
+                    if self.try_reload("file change") {
+                        *last_mtimes = current_mtimes;
+                        *consecutive_failures = 0;
+                        *exhausted_mtimes = None;
+                    } else {
+                        *consecutive_failures = consecutive_failures.saturating_add(1);
+                        if *consecutive_failures >= MAX_RELOAD_RETRIES {
+                            *exhausted_mtimes = Some(current_mtimes);
+                            *consecutive_failures = 0;
+                        }
+                    }
+                }
+            };
 
             loop {
                 #[cfg(unix)]
@@ -249,15 +280,14 @@ impl TlsListenerState {
 
                     tokio::select! {
                         Some(()) = sighup_fut => {
-                            last_mtimes = file_mtimes(&self.config);
-                            self.try_reload("SIGHUP");
+                            if self.try_reload("SIGHUP") {
+                                last_mtimes = file_mtimes(&self.config);
+                                consecutive_failures = 0;
+                                exhausted_mtimes = None;
+                            }
                         }
                         _ = interval.tick() => {
-                            let current_mtimes = file_mtimes(&self.config);
-                            if current_mtimes != last_mtimes {
-                                last_mtimes = current_mtimes;
-                                self.try_reload("file change");
-                            }
+                            check_mtime(&mut last_mtimes, &mut consecutive_failures, &mut exhausted_mtimes);
                         }
                     }
                 }
@@ -265,24 +295,20 @@ impl TlsListenerState {
                 #[cfg(not(unix))]
                 {
                     interval.tick().await;
-                    let current_mtimes = file_mtimes(&self.config);
-                    if current_mtimes != last_mtimes {
-                        last_mtimes = current_mtimes;
-                        self.try_reload("file change");
-                    }
+                    check_mtime(&mut last_mtimes, &mut consecutive_failures, &mut exhausted_mtimes);
                 }
             }
         })
     }
 }
 
+type FileMtimes = (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>);
+
 fn file_mtime(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
-fn file_mtimes(
-    cfg: &ListenTlsConfig,
-) -> (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) {
+fn file_mtimes(cfg: &ListenTlsConfig) -> FileMtimes {
     (
         file_mtime(&cfg.cert_file),
         file_mtime(&cfg.key_file),

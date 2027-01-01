@@ -83,3 +83,4 @@ hyper-util.workspace = true
 a2a-rs.workspace = true
 rcgen = "0.13"
 tempfile = "3"
+async-trait = "0.1"

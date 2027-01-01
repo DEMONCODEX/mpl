@@ -11,6 +11,10 @@ data:
       upstream: "{{ .Values.transport.upstream }}"
       protocol: {{ .Values.transport.protocol }}
       {{- if or .Values.transport.tls.listen.enabled .Values.transport.tls.upstream.enabled }}
+      {{- $needsTlsSecret := or .Values.transport.tls.listen.enabled (and .Values.transport.tls.upstream.enabled (or .Values.transport.tls.upstream.caFile .Values.transport.tls.upstream.clientCert .Values.transport.tls.upstream.clientKey)) }}
+      {{- if and $needsTlsSecret (not .Values.transport.tls.secretName) }}
+      {{- fail "transport.tls.secretName is required when TLS listener or upstream TLS certificate/CA files are enabled" }}
+      {{- end }}
       tls:
         {{- if .Values.transport.tls.listen.enabled }}
         listen:

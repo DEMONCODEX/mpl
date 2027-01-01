@@ -137,6 +137,9 @@ pub struct ProxyState {
 
     /// closegate tool-call gate, when configured
     pub closegate: Option<Arc<crate::integrations::closegate::ClosegateGate>>,
+
+    /// carveout tool-call gate, when configured
+    pub carveout: Option<Arc<crate::integrations::carveout::CarveoutGate>>,
     /// regulog proof record writer (`None` unless `mpl.proof_records_dir` is set)
     pub proof_recorder: Option<ProofRecorder>,
 
@@ -164,6 +167,14 @@ impl ProxyState {
 
         // One actor source for every integration (closegate's own pair, else `actor:`).
         let actor = crate::integrations::actor::effective(&config);
+
+        // carveout tool-call gate: a bad config stops the proxy rather than failing open.
+        let carveout = match &config.carveout {
+            Some(cfg) => Some(Arc::new(
+                crate::integrations::carveout::CarveoutGate::from_config(cfg)?,
+            )),
+            None => None,
+        };
 
         // closegate tool-call gate: a bad config stops the proxy rather than failing open.
         let closegate = match &config.closegate {
@@ -225,12 +236,31 @@ impl ProxyState {
         let qom_data_dir = data_path.join("qom");
         let qom_recorder = Arc::new(QomRecorder::new(QomRecorderConfig {
             data_dir: qom_data_dir,
+            audit: config.observability.audit.clone(),
             ..Default::default()
         }));
 
         // Load QoM events from disk
         if let Err(e) = qom_recorder.load_from_disk().await {
             warn!("Failed to load QoM events: {}", e);
+        }
+
+        if config
+            .observability
+            .audit
+            .retention_days
+            .is_some_and(|days| days > 0)
+        {
+            let recorder = Arc::downgrade(&qom_recorder);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    let Some(recorder) = recorder.upgrade() else {
+                        break;
+                    };
+                    recorder.expire_audit_logs().await;
+                }
+            });
         }
 
         // Load ontology specs from registry
@@ -260,6 +290,7 @@ impl ProxyState {
             completed_toc: Arc::new(RwLock::new(HashMap::new())),
             toc_counter: std::sync::atomic::AtomicU64::new(0),
             closegate,
+            carveout,
             proof_recorder,
             actor,
             regulus,
@@ -969,13 +1000,51 @@ impl ProxyState {
             }
         }
 
+        // carveout tool-call gate: after regulus, before closegate — a legal "no"
+        // should not create an approval request, and an escalated call is not
+        // forwarded either.
+        let gate_outcome = match crate::integrations::carveout::apply(
+            self.carveout.as_deref(),
+            &self.qom_recorder,
+            &stype,
+            &headers,
+            &payload,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(blocked) => {
+                self.record_held_event(deferred_event.take(), &[], None)
+                    .await;
+                let (mut outcome, blocked) = *blocked;
+                if let Some((_, call)) = regulus_call.as_ref() {
+                    outcome.regulus = Some(call.summary());
+                }
+                // A call the gate held or blocked still gets its proof record.
+                if let Err(resp) = self.persist_proof_record(
+                    &headers,
+                    CallRecord {
+                        validation: validation_result.as_ref(),
+                        gate: Some(&outcome),
+                        ..CallRecord::new(&payload)
+                    },
+                ) {
+                    return Ok(resp);
+                }
+                return Ok(blocked);
+            }
+        };
+
         // closegate tool-call gate: a gated tools/call is forwarded only on "allow".
+        // It builds on the carveout outcome, so a call closegate blocks still
+        // carries the carveout verdict in its record.
         let mut gate_outcome = match crate::integrations::closegate::apply(
             self.closegate.as_deref(),
             &self.qom_recorder,
             &stype,
             &headers,
             &payload,
+            gate_outcome,
         )
         .await
         {

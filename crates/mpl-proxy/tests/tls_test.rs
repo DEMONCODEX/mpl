@@ -436,3 +436,57 @@ async fn tls_listener_reloads_certificates_and_keeps_valid_on_error() {
 
     assert_eq!(client_ca2.get(&url).send().await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn tls_reload_watcher_picks_up_mtime_change() {
+    let dir = TempDir::new().unwrap();
+    let ca1 = CertBundle::new_ca("ca-1");
+    let ca2 = CertBundle::new_ca("ca-2");
+
+    let (cert1, key1) = ca1.issue_leaf(&["127.0.0.1", "localhost"]);
+    let cert_path = write_pem(&dir, "server.crt", &cert1);
+    let key_path = write_pem(&dir, "server.key", &key1);
+
+    let mut cfg = ProxyConfig::default();
+    cfg.mpl.registry = REGISTRY_PATH.to_string();
+    cfg.transport.tls = Some(TlsConfig {
+        upstream: None,
+        listen: Some(ListenTlsConfig {
+            cert_file: cert_path.to_string_lossy().into_owned(),
+            key_file: key_path.to_string_lossy().into_owned(),
+            client_ca: None,
+        }),
+    });
+
+    let (proxy_addr, _tls_state) = start_tls_proxy(cfg).await;
+    let url = format!("https://{}/health", proxy_addr);
+
+    let client_ca2 = Client::builder()
+        .use_rustls_tls()
+        .add_root_certificate(ReqwestCert::from_pem(ca2.ca_pem.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+
+    assert!(client_ca2.get(&url).send().await.is_err());
+
+    // Sleep briefly so filesystem mtime advances past the initial snapshot, then write ca2 cert+key
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (cert2, key2) = ca2.issue_leaf(&["127.0.0.1", "localhost"]);
+    fs::write(&cert_path, cert2).unwrap();
+    fs::write(&key_path, key2).unwrap();
+
+    // Watcher polls every 2s; wait up to 6s for it to reload
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        if let Ok(resp) = client_ca2.get(&url).send().await {
+            if resp.status() == 200 {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "TLS reload watcher did not pick up updated cert within 6s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
